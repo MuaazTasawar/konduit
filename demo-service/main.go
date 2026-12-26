@@ -1,275 +1,200 @@
+// The demo service simulates four microservices and sends their telemetry to
+// the collector: traces with the OpenTelemetry SDK, logs and metrics as JSON.
 package main
 
 import (
-	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"log"
-	"math/rand"
+	"log/slog"
+	"math/rand/v2"
 	"net/http"
 	"os"
+	"os/signal"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
 	"time"
 
-	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+	"go.opentelemetry.io/otel/sdk/resource"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
-const collectorURL = "http://localhost:4317"
+const spikeDuration = 30 * time.Second
 
-var services = []string{"auth-service", "payment-service", "user-service"}
-
-// --- Payload types matching collector API ---
-
-type TracePayload struct {
-	TraceID       string            `json:"trace_id"`
-	SpanID        string            `json:"span_id"`
-	ParentSpanID  string            `json:"parent_span_id"`
-	ServiceName   string            `json:"service_name"`
-	OperationName string            `json:"operation_name"`
-	StartTime     time.Time         `json:"start_time"`
-	EndTime       time.Time         `json:"end_time"`
-	StatusCode    uint8             `json:"status_code"`
-	StatusMessage string            `json:"status_message"`
-	Attributes    map[string]string `json:"attributes"`
+func main() {
+	run := serve
+	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
+		run = healthcheck
+	}
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, "konduit-demo:", err)
+		os.Exit(1)
+	}
 }
 
-type LogPayload struct {
-	TraceID     string            `json:"trace_id"`
-	SpanID      string            `json:"span_id"`
-	ServiceName string            `json:"service_name"`
-	Severity    string            `json:"severity"`
-	Message     string            `json:"message"`
-	Timestamp   time.Time         `json:"timestamp"`
-	Attributes  map[string]string `json:"attributes"`
+func env(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
 }
 
-type MetricPayload struct {
-	ServiceName string            `json:"service_name"`
-	MetricName  string            `json:"metric_name"`
-	Value       float64           `json:"value"`
-	Timestamp   time.Time         `json:"timestamp"`
-	Labels      map[string]string `json:"labels"`
+func positive(key string, def int) (int, error) {
+	v, err := strconv.Atoi(env(key, strconv.Itoa(def)))
+	if err != nil || v < 1 {
+		return 0, fmt.Errorf("%s must be a positive whole number", key)
+	}
+	return v, nil
 }
 
-// --- HTTP helpers ---
-
-func post(path string, payload any) error {
-	body, err := json.Marshal(payload)
+func serve() error {
+	rps, err := positive("REQUESTS_PER_SECOND", 4)
 	if err != nil {
 		return err
 	}
-	resp, err := http.Post(collectorURL+path, "application/json", bytes.NewReader(body))
+	spikeEvery, err := positive("SPIKE_INTERVAL_SECONDS", 600)
+	if err != nil {
+		return err
+	}
+	autoSpike, err := strconv.ParseBool(env("AUTO_SPIKE", "true"))
+	if err != nil {
+		return errors.New("AUTO_SPIKE must be true or false")
+	}
+	client := &collectorClient{
+		baseURL: strings.TrimRight(env("COLLECTOR_URL", "http://localhost:4317"), "/"),
+		apiKey:  os.Getenv("INGEST_API_KEY"),
+		http:    http.Client{Timeout: 10 * time.Second},
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	slog.Info("waiting for the collector", "url", client.baseURL)
+	if err := client.waitReady(ctx); err != nil {
+		return nil // interrupted while waiting
+	}
+
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) { slog.Warn("trace export failed", "error", err) }))
+	tracers, err := newTracers(ctx, client)
+	if err != nil {
+		return err
+	}
+	sim := newSimulator(tracers, client)
+
+	port := env("PORT", "8080")
+	srv := &http.Server{Addr: ":" + port, Handler: routes(sim), ReadHeaderTimeout: 5 * time.Second}
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.ListenAndServe() }()
+	slog.Info("simulating traffic", "services", services, "requests_per_second", rps, "port", port)
+
+	requests := time.NewTicker(time.Second / time.Duration(rps))
+	defer requests.Stop()
+	flush := time.NewTicker(3 * time.Second)
+	defer flush.Stop()
+	var spikes <-chan time.Time
+	if autoSpike {
+		t := time.NewTicker(time.Duration(spikeEvery) * time.Second)
+		defer t.Stop()
+		spikes = t.C
+	}
+
+	for {
+		select {
+		case now := <-requests.C:
+			sim.request(ctx, scenarios[rand.IntN(len(scenarios))], now)
+		case now := <-flush.C:
+			logs, metrics := sim.drain(now)
+			if len(logs) == 0 {
+				continue
+			}
+			err := errors.Join(client.send(ctx, "/api/v1/logs", logs), client.send(ctx, "/api/v1/metrics", metrics))
+			if err != nil && ctx.Err() == nil {
+				slog.Warn("could not send telemetry", "error", err)
+			}
+		case <-spikes:
+			service := services[1+rand.IntN(len(services)-1)] // the gateway fails by cascade
+			slog.Info("injecting error spike", "service", service, "for", spikeDuration.String())
+			sim.spike(service, spikeDuration)
+		case err := <-serveErr:
+			return err
+		case <-ctx.Done():
+			downCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			errs := []error{srv.Shutdown(downCtx)}
+			for _, tp := range tracers {
+				errs = append(errs, tp.Shutdown(downCtx))
+			}
+			return errors.Join(errs...)
+		}
+	}
+}
+
+// newTracers creates one provider per simulated service, because the service
+// name belongs to the provider's resource.
+func newTracers(ctx context.Context, client *collectorClient) (map[string]*sdktrace.TracerProvider, error) {
+	opts := []otlptracehttp.Option{
+		otlptracehttp.WithEndpointURL(client.baseURL + "/v1/traces"),
+		otlptracehttp.WithCompression(otlptracehttp.GzipCompression),
+	}
+	if client.apiKey != "" {
+		opts = append(opts, otlptracehttp.WithHeaders(map[string]string{"Authorization": "Bearer " + client.apiKey}))
+	}
+	out := map[string]*sdktrace.TracerProvider{}
+	for _, service := range services {
+		exporter, err := otlptracehttp.New(ctx, opts...)
+		if err != nil {
+			return nil, err
+		}
+		out[service] = sdktrace.NewTracerProvider(
+			sdktrace.WithBatcher(exporter, sdktrace.WithBatchTimeout(time.Second)),
+			sdktrace.WithResource(resource.NewSchemaless(
+				attribute.String("service.name", service),
+				attribute.String("deployment.environment.name", "demo"),
+			)),
+		)
+	}
+	return out, nil
+}
+
+func routes(sim *simulator) http.Handler {
+	reply := func(w http.ResponseWriter, status int, body any) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(body)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
+		reply(w, http.StatusOK, map[string]any{"status": "ok", "service": "konduit-demo", "services": services})
+	})
+	mux.HandleFunc("POST /spike/{service}", func(w http.ResponseWriter, r *http.Request) {
+		service := r.PathValue("service")
+		if !slices.Contains(services, service) {
+			reply(w, http.StatusNotFound, map[string]any{"error": "unknown service", "services": services})
+			return
+		}
+		slog.Info("manual error spike", "service", service)
+		sim.spike(service, spikeDuration)
+		reply(w, http.StatusAccepted, map[string]any{"message": fmt.Sprintf("%s will fail for %s", service, spikeDuration)})
+	})
+	return mux
+}
+
+// healthcheck lets the shell-less container image probe itself.
+func healthcheck() error {
+	client := http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get("http://127.0.0.1:" + env("PORT", "8080") + "/health")
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("collector returned %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusOK {
+		return errors.New(resp.Status)
 	}
 	return nil
-}
-
-// --- Simulation logic ---
-
-func simulateRequest(serviceName string, forceError bool) {
-	traceID := uuid.New().String()
-	spanID := uuid.New().String()
-	startTime := time.Now().UTC()
-
-	// Simulate processing time
-	latencyMs := 20 + rand.Intn(180)
-	if forceError {
-		latencyMs = 800 + rand.Intn(1200) // errors are slow
-	}
-	time.Sleep(time.Duration(latencyMs) * time.Millisecond)
-	endTime := time.Now().UTC()
-
-	statusCode := uint8(0) // 0 = OK
-	statusMsg := "OK"
-	severity := "INFO"
-	logMsg := fmt.Sprintf("Handled request in %dms", latencyMs)
-
-	if forceError {
-		statusCode = 2 // ERROR
-		statusMsg = "internal error: downstream timeout"
-		severity = "ERROR"
-		logMsg = fmt.Sprintf("Request failed after %dms: downstream timeout", latencyMs)
-	}
-
-	operations := map[string][]string{
-		"auth-service":    {"ValidateToken", "RefreshToken", "Login", "Logout"},
-		"payment-service": {"ProcessPayment", "RefundPayment", "GetBalance", "CreateOrder"},
-		"user-service":    {"GetUser", "UpdateUser", "DeleteUser", "ListUsers"},
-	}
-
-	ops := operations[serviceName]
-	if ops == nil {
-		ops = []string{"HandleRequest"}
-	}
-	operation := ops[rand.Intn(len(ops))]
-
-	// Send trace
-	trace := TracePayload{
-		TraceID:       traceID,
-		SpanID:        spanID,
-		ServiceName:   serviceName,
-		OperationName: operation,
-		StartTime:     startTime,
-		EndTime:       endTime,
-		StatusCode:    statusCode,
-		StatusMessage: statusMsg,
-		Attributes: map[string]string{
-			"http.method":      "POST",
-			"http.status_code": fmt.Sprintf("%d", 200+int(statusCode)*300),
-			"latency_ms":       fmt.Sprintf("%d", latencyMs),
-		},
-	}
-	if err := post("/api/v1/traces", trace); err != nil {
-		log.Printf("⚠️  trace send failed for %s: %v", serviceName, err)
-	}
-
-	// Send log
-	logEntry := LogPayload{
-		TraceID:     traceID,
-		SpanID:      spanID,
-		ServiceName: serviceName,
-		Severity:    severity,
-		Message:     logMsg,
-		Timestamp:   endTime,
-		Attributes: map[string]string{
-			"operation": operation,
-		},
-	}
-	if err := post("/api/v1/logs", logEntry); err != nil {
-		log.Printf("⚠️  log send failed for %s: %v", serviceName, err)
-	}
-}
-
-func simulateMetrics(serviceName string, errorRate float64) {
-	metric := MetricPayload{
-		ServiceName: serviceName,
-		MetricName:  "error_rate",
-		Value:       errorRate,
-		Timestamp:   time.Now().UTC(),
-		Labels: map[string]string{
-			"env": "demo",
-		},
-	}
-	if err := post("/api/v1/metrics", metric); err != nil {
-		log.Printf("⚠️  metric send failed for %s: %v", serviceName, err)
-	}
-
-	// Also send request latency metric
-	latency := MetricPayload{
-		ServiceName: serviceName,
-		MetricName:  "avg_latency_ms",
-		Value:       float64(50 + rand.Intn(200)),
-		Timestamp:   time.Now().UTC(),
-		Labels:      map[string]string{"env": "demo"},
-	}
-	if err := post("/api/v1/metrics", latency); err != nil {
-		log.Printf("⚠️  latency metric send failed for %s: %v", serviceName, err)
-	}
-}
-
-// runServiceSimulator runs a continuous simulation loop for one service.
-// Every ~3s it sends a normal request + metrics.
-// Every ~60s it triggers an error spike lasting ~15s.
-func runServiceSimulator(serviceName string) {
-	log.Printf("🚀 Starting simulator for %s", serviceName)
-
-	tickerNormal := time.NewTicker(3 * time.Second)
-	tickerSpike := time.NewTicker(time.Duration(60+rand.Intn(60)) * time.Second)
-
-	spikeActive := false
-	spikeEnd := time.Time{}
-
-	for {
-		select {
-		case <-tickerNormal.C:
-			forceError := spikeActive && time.Now().Before(spikeEnd)
-			if !forceError && spikeActive {
-				spikeActive = false
-				log.Printf("✅ [%s] spike ended, returning to baseline", serviceName)
-			}
-
-			go simulateRequest(serviceName, forceError)
-
-			errorRate := 0.01 + rand.Float64()*0.03 // baseline 1-4%
-			if forceError {
-				errorRate = 0.7 + rand.Float64()*0.3 // spike 70-100%
-			}
-			simulateMetrics(serviceName, errorRate)
-
-		case <-tickerSpike.C:
-			spikeActive = true
-			spikeEnd = time.Now().Add(15 * time.Second)
-			log.Printf("🚨 [%s] INJECTING ERROR SPIKE for 15s", serviceName)
-			// Reset spike ticker with new random interval
-			tickerSpike.Reset(time.Duration(60+rand.Intn(60)) * time.Second)
-		}
-	}
-}
-
-func main() {
-	rand.Seed(time.Now().UnixNano())
-
-	// Wait for collector to be ready
-	log.Println("⏳ Waiting for collector to be ready...")
-	for i := 0; i < 10; i++ {
-		resp, err := http.Get(collectorURL + "/health")
-		if err == nil && resp.StatusCode == 200 {
-			resp.Body.Close()
-			log.Println("✅ Collector is ready")
-			break
-		}
-		if i == 9 {
-			log.Fatal("❌ Collector not reachable after 10 attempts. Is it running?")
-		}
-		time.Sleep(2 * time.Second)
-	}
-
-	// Start a simulator goroutine per service
-	for _, svc := range services {
-		go runServiceSimulator(svc)
-	}
-
-	// Expose a simple status endpoint
-	port := "8080"
-	if p := os.Getenv("PORT"); p != "" {
-		port = p
-	}
-
-	gin.SetMode(gin.ReleaseMode)
-	r := gin.Default()
-
-	r.GET("/health", func(c *gin.Context) {
-		c.JSON(200, gin.H{
-			"status":   "ok",
-			"service":  "konduit-demo",
-			"services": services,
-		})
-	})
-
-	r.GET("/spike/:service", func(c *gin.Context) {
-		// Manual spike trigger for demos
-		svc := c.Param("service")
-		go func() {
-			log.Printf("🚨 [%s] MANUAL SPIKE triggered via API", svc)
-			for i := 0; i < 20; i++ {
-				simulateRequest(svc, true)
-				simulateMetrics(svc, 0.8+rand.Float64()*0.2)
-				time.Sleep(500 * time.Millisecond)
-			}
-			log.Printf("✅ [%s] manual spike complete", svc)
-		}()
-		c.JSON(200, gin.H{"message": fmt.Sprintf("spike injected into %s", svc)})
-	})
-
-	log.Printf("🌐 Demo service status at http://localhost:%s/health", port)
-	log.Printf("💡 Trigger a manual spike: GET http://localhost:%s/spike/auth-service", port)
-
-	if err := r.Run(":" + port); err != nil {
-		log.Fatal(err)
-	}
 }
