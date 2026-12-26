@@ -1,30 +1,19 @@
 import type { Metadata } from "next";
-import "./globals.css";
 import Navbar from "@/components/Navbar";
+import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Konduit — Observability",
+  title: { default: "Konduit", template: "%s · Konduit" },
   description: "Self-hosted distributed tracing and AI root cause analysis",
+  robots: { index: false },
 };
 
-export default function RootLayout({
-  children,
-}: {
-  children: React.ReactNode;
-}) {
+export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="en">
-      <body className="scanlines">
+      <body>
         <Navbar />
-        <main
-          style={{
-            maxWidth: "1400px",
-            margin: "0 auto",
-            padding: "1.5rem",
-          }}
-        >
-          {children}
-        </main>
+        <main className="page">{children}</main>
       </body>
     </html>
   );

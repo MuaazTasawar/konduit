@@ -1,141 +1,137 @@
 "use client";
 
-import { Metric } from "@/lib/api";
+import { useEffect, useRef, useState } from "react";
+import { formatTime, niceTicks } from "@/lib/format";
 
-interface Props {
-  metrics: Metric[];
-  serviceName: string;
-  metricName?: string;
-  height?: number;
+export interface Series {
+  name: string;
+  color: string;
+  values: number[];
 }
 
-export default function MetricsChart({
-  metrics,
-  serviceName,
-  metricName = "error_rate",
-  height = 120,
-}: Props) {
-  if (metrics.length === 0) {
-    return (
-      <div
-        style={{
-          height,
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          color: "var(--text-muted)",
-          fontSize: "0.8rem",
-          background: "var(--bg-secondary)",
-          borderRadius: "6px",
-        }}
-      >
-        No metric data yet
-      </div>
-    );
+interface Props {
+  title: string;
+  times: number[];
+  series: Series[];
+  format: (value: number) => string;
+  height?: number;
+  /** Dashed horizontal line, such as an anomaly's baseline. */
+  baseline?: number;
+  /** Vertical line at a moment in time. */
+  marker?: { time: number; label: string };
+}
+
+const PAD = { left: 52, right: 12, top: 18, bottom: 22 };
+
+/** Time-series lines sharing one axis. Times must be in ascending order. */
+export default function MetricsChart({ title, times, series, format, height = 180, baseline, marker }: Props) {
+  const box = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(600);
+  const [hover, setHover] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (!box.current) return;
+    const observer = new ResizeObserver(([entry]) => setWidth(Math.max(entry.contentRect.width, 200)));
+    observer.observe(box.current);
+    return () => observer.disconnect();
+  }, []);
+
+  const count = times.length;
+  const index = hover !== null && hover < count ? hover : null;
+  const [t0, t1] = [times[0], times[count - 1]];
+  const max = series.reduce((m, s) => s.values.reduce((a, b) => Math.max(a, b), m), baseline ?? 0);
+  const ticks = niceTicks(max);
+  const top = ticks[ticks.length - 1];
+  const plotW = width - PAD.left - PAD.right;
+  const plotH = height - PAD.top - PAD.bottom;
+  const x = (t: number) => PAD.left + (t1 > t0 ? ((t - t0) / (t1 - t0)) * plotW : plotW / 2);
+  const y = (v: number) => PAD.top + plotH - (Math.max(v, 0) / top) * plotH;
+
+  function nearest(clientX: number, rect: DOMRect) {
+    const px = clientX - rect.left;
+    let best = 0;
+    for (let i = 1; i < count; i++) if (Math.abs(x(times[i]) - px) < Math.abs(x(times[best]) - px)) best = i;
+    setHover(best);
   }
 
-  const sorted = [...metrics].sort(
-    (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
-  );
-
-  const values = sorted.map((m) => m.value);
-  const max = Math.max(...values, 0.01);
-  const min = Math.min(...values);
-  const range = max - min || 0.01;
-
-  const width = 600;
-  const padL = 40;
-  const padR = 10;
-  const padT = 10;
-  const padB = 20;
-  const chartW = width - padL - padR;
-  const chartH = height - padT - padB;
-
-  const points = sorted.map((m, i) => {
-    const x = padL + (i / Math.max(sorted.length - 1, 1)) * chartW;
-    const y = padT + chartH - ((m.value - min) / range) * chartH;
-    return { x, y, m };
-  });
-
-  const pathD = points
-    .map((p, i) => `${i === 0 ? "M" : "L"} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`)
-    .join(" ");
-
-  const areaD =
-    pathD +
-    ` L ${points[points.length - 1].x.toFixed(1)} ${(padT + chartH).toFixed(1)}` +
-    ` L ${padL} ${(padT + chartH).toFixed(1)} Z`;
-
-  // Detect if latest value is anomalous (> 0.3 error rate)
-  const latest = values[values.length - 1];
-  const isAnomalous = metricName === "error_rate" && latest > 0.3;
-  const lineColor = isAnomalous ? "var(--error)" : "var(--accent)";
-  const areaColor = isAnomalous ? "rgba(239,68,68,0.1)" : "rgba(59,130,246,0.1)";
-
   return (
-    <div>
-      <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "6px" }}>
-        <span style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
-          {serviceName} — {metricName}
-        </span>
-        <span
-          style={{
-            fontSize: "0.75rem",
-            fontWeight: "600",
-            color: isAnomalous ? "var(--error)" : "var(--accent-bright)",
+    <div className="stack-sm">
+      <div className="row between">
+        <h2>{title}</h2>
+        {series.length > 1 && (
+          <div className="row small">
+            {series.map((s) => (
+              <span key={s.name}><span className="swatch" style={{ background: s.color }} />{s.name}</span>
+            ))}
+          </div>
+        )}
+      </div>
+      <div className="chart" ref={box}>
+        <svg
+          height={height} viewBox={`0 0 ${width} ${height}`} role="img" tabIndex={0}
+          aria-label={`${title}. Latest: ${series.map((s) => `${s.name} ${format(s.values[count - 1])}`).join(", ")}. Use the arrow keys to read values.`}
+          onPointerMove={(e) => nearest(e.clientX, e.currentTarget.getBoundingClientRect())}
+          onPointerLeave={() => setHover(null)}
+          onBlur={() => setHover(null)}
+          onKeyDown={(e) => {
+            const step = e.key === "ArrowLeft" ? -1 : e.key === "ArrowRight" ? 1 : 0;
+            if (!step) return;
+            e.preventDefault();
+            setHover(Math.min(Math.max((index ?? count - 1) + step, 0), count - 1));
           }}
         >
-          latest: {(latest * 100).toFixed(1)}%
-          {isAnomalous && " ⚠"}
-        </span>
-      </div>
-      <svg
-        viewBox={`0 0 ${width} ${height}`}
-        style={{ width: "100%", height, display: "block" }}
-      >
-        {/* Grid lines */}
-        {[0, 0.25, 0.5, 0.75, 1].map((frac) => {
-          const y = padT + frac * chartH;
-          const val = max - frac * range;
-          return (
-            <g key={frac}>
-              <line
-                x1={padL} y1={y} x2={padL + chartW} y2={y}
-                stroke="var(--border)" strokeWidth="0.5"
-              />
-              <text
-                x={padL - 4} y={y + 4}
-                fontSize="9" fill="var(--text-muted)"
-                textAnchor="end"
-              >
-                {(val * 100).toFixed(0)}%
-              </text>
+          {ticks.map((t) => (
+            <g key={t}>
+              <line x1={PAD.left} x2={width - PAD.right} y1={y(t)} y2={y(t)} stroke="var(--border)" strokeWidth={t === 0 ? 1 : 0.5} />
+              <text x={PAD.left - 8} y={y(t) + 4} textAnchor="end">{format(t)}</text>
             </g>
-          );
-        })}
-
-        {/* Area fill */}
-        <path d={areaD} fill={areaColor} />
-
-        {/* Line */}
-        <path
-          d={pathD}
-          fill="none"
-          stroke={lineColor}
-          strokeWidth="1.5"
-          strokeLinejoin="round"
-        />
-
-        {/* Latest point dot */}
-        {points.length > 0 && (
-          <circle
-            cx={points[points.length - 1].x}
-            cy={points[points.length - 1].y}
-            r="3"
-            fill={lineColor}
-          />
+          ))}
+          <text x={PAD.left} y={height - 4}>{formatTime(t0)}</text>
+          {t1 > t0 && <text x={width - PAD.right} y={height - 4} textAnchor="end">{formatTime(t1)}</text>}
+          {baseline !== undefined && (
+            <line x1={PAD.left} x2={width - PAD.right} y1={y(baseline)} y2={y(baseline)} stroke="var(--text-muted)" strokeDasharray="4 4" />
+          )}
+          {marker && marker.time >= t0 && marker.time <= t1 && (
+            <g>
+              <line x1={x(marker.time)} x2={x(marker.time)} y1={PAD.top} y2={PAD.top + plotH} stroke="var(--error)" strokeDasharray="2 3" />
+              <text x={x(marker.time)} y={11} textAnchor="middle">{marker.label}</text>
+            </g>
+          )}
+          {series.map((s) => (
+            <polyline key={s.name} fill="none" stroke={s.color} strokeWidth={2} strokeLinejoin="round" strokeLinecap="round"
+              points={s.values.map((v, i) => `${x(times[i]).toFixed(1)},${y(v).toFixed(1)}`).join(" ")} />
+          ))}
+          {index !== null && (
+            <g>
+              <line x1={x(times[index])} x2={x(times[index])} y1={PAD.top} y2={PAD.top + plotH} stroke="var(--text-muted)" />
+              {series.map((s) => (
+                <circle key={s.name} cx={x(times[index])} cy={y(s.values[index])} r={4} fill={s.color} stroke="var(--bg-card)" strokeWidth={2} />
+              ))}
+            </g>
+          )}
+        </svg>
+        {index !== null && (
+          <div className="chart-tip" style={x(times[index]) < width / 2 ? { left: x(times[index]) + 12 } : { right: width - x(times[index]) + 12 }}>
+            <div className="muted">{formatTime(times[index])}</div>
+            {series.map((s) => (
+              <div key={s.name}><span className="swatch" style={{ background: s.color }} />{s.name}: <strong>{format(s.values[index])}</strong></div>
+            ))}
+          </div>
         )}
-      </svg>
+      </div>
+      <details>
+        <summary>Show as table</summary>
+        <div className="table-wrap" style={{ maxHeight: 220 }}>
+          <table>
+            <thead><tr><th>Time</th>{series.map((s) => <th key={s.name} className="num">{s.name}</th>)}</tr></thead>
+            <tbody>
+              {times.map((t, i) => (
+                <tr key={i}><td>{formatTime(t)}</td>{series.map((s) => <td key={s.name} className="num">{format(s.values[i])}</td>)}</tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </details>
     </div>
   );
 }

@@ -1,214 +1,74 @@
 "use client";
 
-import { Trace } from "@/lib/api";
+import Link from "next/link";
+import { useState } from "react";
+import { apiUrl, isError, type Span } from "@/lib/api";
+import { formatDateTime, formatDuration } from "@/lib/format";
+import { layoutTrace, serviceColors } from "@/lib/trace";
+import { usePolling } from "@/lib/usePolling";
+import { Attributes, Empty, ErrorNotice } from "./ui";
 
-interface Props {
-  spans: Trace[];
-}
+export default function TraceWaterfall({ traceId }: { traceId: string }) {
+  // Keeps refreshing, because late spans can arrive after the trace is opened.
+  const { data, error, loading } = usePolling<{ spans: Span[] }>(apiUrl(`traces/${encodeURIComponent(traceId)}`), 15_000);
+  const [open, setOpen] = useState<string | null>(null);
 
-export default function TraceWaterfall({ spans }: Props) {
-  if (spans.length === 0) {
-    return (
-      <div
-        style={{
-          color: "var(--text-muted)",
-          textAlign: "center",
-          padding: "2rem",
-          fontSize: "0.85rem",
-        }}
-      >
-        No spans found for this trace.
-      </div>
-    );
-  }
-
-  // Calculate timeline boundaries
-  const startTimes = spans.map((s) => new Date(s.start_time).getTime());
-  const endTimes = spans.map((s) => new Date(s.end_time).getTime());
-  const minTime = Math.min(...startTimes);
-  const maxTime = Math.max(...endTimes);
-  const totalDuration = maxTime - minTime || 1;
-
-  // Sort by start time
-  const sorted = [...spans].sort(
-    (a, b) =>
-      new Date(a.start_time).getTime() - new Date(b.start_time).getTime()
-  );
-
-  const serviceColors: Record<string, string> = {
-    "auth-service": "#3b82f6",
-    "payment-service": "#10b981",
-    "user-service": "#f59e0b",
-    "api-gateway": "#8b5cf6",
-  };
-
-  function getColor(serviceName: string): string {
-    return serviceColors[serviceName] ?? "#64748b";
-  }
+  const { rows, totalMs } = layoutTrace(data?.spans ?? []);
+  const colors = serviceColors(rows.map((r) => r.span.service_name));
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
-      {/* Timeline header */}
-      <div
-        style={{
-          display: "grid",
-          gridTemplateColumns: "200px 1fr",
-          gap: "1rem",
-          marginBottom: "8px",
-          paddingBottom: "8px",
-          borderBottom: "1px solid var(--border)",
-        }}
-      >
-        <span
-          style={{ fontSize: "0.7rem", color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.1em" }}
-        >
-          Span
-        </span>
-        <div style={{ display: "flex", justifyContent: "space-between" }}>
-          <span style={{ fontSize: "0.7rem", color: "var(--text-muted)" }}>
-            0ms
-          </span>
-          <span style={{ fontSize: "0.7rem", color: "var(--text-muted)" }}>
-            {totalDuration.toFixed(0)}ms
-          </span>
-        </div>
+    <div className="stack-sm">
+      <div className="row between">
+        <h2>Trace waterfall</h2>
+        <Link href={`/logs?trace_id=${encodeURIComponent(traceId)}&window=10080`}>Logs of this trace</Link>
       </div>
-
-      {/* Spans */}
-      {sorted.map((span) => {
-        const spanStart = new Date(span.start_time).getTime();
-        const spanEnd = new Date(span.end_time).getTime();
-        const offsetPct = ((spanStart - minTime) / totalDuration) * 100;
-        const widthPct = Math.max(
-          ((spanEnd - spanStart) / totalDuration) * 100,
-          0.5
-        );
-        const color = getColor(span.service_name);
-        const isError = span.status_code !== 0;
-
-        return (
-          <div
-            key={span.span_id}
-            style={{
-              display: "grid",
-              gridTemplateColumns: "200px 1fr",
-              gap: "1rem",
-              alignItems: "center",
-            }}
-          >
-            {/* Span info */}
-            <div style={{ overflow: "hidden" }}>
-              <div
-                style={{
-                  fontSize: "0.75rem",
-                  fontWeight: "600",
-                  color: isError ? "var(--error)" : "var(--text-primary)",
-                  whiteSpace: "nowrap",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                }}
-              >
-                {span.operation_name}
-              </div>
-              <div
-                style={{
-                  fontSize: "0.65rem",
-                  color: "var(--text-muted)",
-                  marginTop: "2px",
-                }}
-              >
-                {span.service_name} · {span.duration_ms.toFixed(0)}ms
-              </div>
-            </div>
-
-            {/* Waterfall bar */}
-            <div
-              style={{
-                position: "relative",
-                height: "24px",
-                background: "var(--bg-secondary)",
-                borderRadius: "4px",
-                overflow: "hidden",
-              }}
-            >
-              <div
-                style={{
-                  position: "absolute",
-                  left: `${offsetPct}%`,
-                  width: `${widthPct}%`,
-                  height: "100%",
-                  background: isError
-                    ? "var(--error)"
-                    : color,
-                  opacity: isError ? 0.9 : 0.75,
-                  borderRadius: "3px",
-                  display: "flex",
-                  alignItems: "center",
-                  paddingLeft: "6px",
-                  minWidth: "2px",
-                }}
-              >
-                {widthPct > 8 && (
-                  <span
-                    style={{
-                      fontSize: "0.6rem",
-                      color: "white",
-                      fontWeight: "600",
-                      whiteSpace: "nowrap",
-                    }}
-                  >
-                    {span.duration_ms.toFixed(0)}ms
-                  </span>
-                )}
-              </div>
-            </div>
+      <div className="mono muted">{traceId}</div>
+      <ErrorNotice message={error} />
+      {rows.length === 0 ? (
+        !error && <Empty loading={loading}>No spans were found for this trace. It may have expired.</Empty>
+      ) : (
+        <>
+          <div className="row small">
+            {[...colors].map(([service, color]) => (
+              <span key={service}><span className="swatch" style={{ background: color }} />{service}</span>
+            ))}
           </div>
-        );
-      })}
-
-      {/* Legend */}
-      <div
-        style={{
-          display: "flex",
-          gap: "1rem",
-          marginTop: "1rem",
-          paddingTop: "1rem",
-          borderTop: "1px solid var(--border)",
-          flexWrap: "wrap",
-        }}
-      >
-        {Object.entries(serviceColors).map(([svc, color]) => (
-          <div
-            key={svc}
-            style={{ display: "flex", alignItems: "center", gap: "6px" }}
-          >
-            <div
-              style={{
-                width: "10px",
-                height: "10px",
-                borderRadius: "2px",
-                background: color,
-              }}
-            />
-            <span style={{ fontSize: "0.7rem", color: "var(--text-muted)" }}>
-              {svc}
-            </span>
+          <div className="row between small muted">
+            <span>{rows.length} spans</span>
+            <span>Total {formatDuration(totalMs)}</span>
           </div>
-        ))}
-        <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-          <div
-            style={{
-              width: "10px",
-              height: "10px",
-              borderRadius: "2px",
-              background: "var(--error)",
-            }}
-          />
-          <span style={{ fontSize: "0.7rem", color: "var(--text-muted)" }}>
-            error
-          </span>
-        </div>
-      </div>
+          <div>
+            {rows.map(({ span, depth, left, width }) => {
+              const expanded = open === span.span_id;
+              return (
+                <div key={span.span_id}>
+                  <button className="span-row" aria-expanded={expanded} onClick={() => setOpen(expanded ? null : span.span_id)}>
+                    <span className="span-name" style={{ paddingLeft: Math.min(depth, 8) * 12 }} title={span.operation_name}>
+                      {isError(span) && <span style={{ color: "var(--error)" }}>✕ </span>}
+                      {span.operation_name}
+                      <span className="small muted"> · {span.service_name} · {formatDuration(span.duration_ms)}</span>
+                    </span>
+                    <span className="span-track">
+                      <span className="span-bar" style={{
+                        left: `${left}%`, width: `${width}%`, background: colors.get(span.service_name),
+                        outline: isError(span) ? "2px solid var(--error)" : undefined, outlineOffset: 1,
+                      }} />
+                    </span>
+                  </button>
+                  {expanded && (
+                    <dl className="details card" style={{ margin: "4px 0 8px" }}>
+                      <dt>Started</dt><dd>{formatDateTime(span.start_time)}</dd>
+                      <dt>Status</dt><dd>{isError(span) ? `Error: ${span.status_message || "no message"}` : "OK"}</dd>
+                      <dt>Span ID</dt><dd className="mono">{span.span_id}</dd>
+                      <Attributes values={span.attributes} />
+                    </dl>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </>
+      )}
     </div>
   );
 }
