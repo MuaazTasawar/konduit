@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [collector, demo-service]
+    defaults:
+      run:
+        working-directory: ${{ matrix.module }}
+    services:
+      clickhouse:
+        image: clickhouse/clickhouse-server:26.8-alpine
+        ports: ["8123:8123"]
+        env:
+          CLICKHOUSE_USER: konduit_user
+          CLICKHOUSE_PASSWORD: konduit_pass
+        options: >-
+          --health-cmd "wget --spider -q http://127.0.0.1:8123/ping"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: ${{ matrix.module }}/go.mod
+          cache-dependency-path: ${{ matrix.module }}/go.sum
+      - name: Formatting
+        run: test -z "$(gofmt -l .)" || { gofmt -d .; exit 1; }
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...
+        env:
+          CLICKHOUSE_TEST_HOST: localhost
+      - name: Known vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+  dashboard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: dashboard
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - run: npm audit --omit=dev --audit-level=high
+
+  stack:
+    name: Full stack
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Create .env
+        run: |
+          cp .env.example .env
+          for key in CLICKHOUSE_PASSWORD INGEST_API_KEY READ_API_KEY DASHBOARD_PASSWORD; do
+            sed -i "s/^$key=$/$key=$(openssl rand -hex 24)/" .env
+          done
+      - run: docker compose --profile demo up -d --build --wait --wait-timeout 180
+      - name: Demo traces are visible through the dashboard
+        run: |
+          set -a; . ./.env; set +a
+          for _ in $(seq 30); do
+            if curl -fsS -u "$DASHBOARD_USER:$DASHBOARD_PASSWORD" localhost:3000/api/collector/overview | jq -e '.services | length == 4'; then exit 0; fi
+            sleep 2
+          done
+          exit 1
+      - if: failure()
+        run: docker compose --profile demo logs --tail 100

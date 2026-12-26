@@ -1,25 +1,86 @@
+name: konduit
+
+x-hardened: &hardened
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  logging: &logging
+    driver: json-file
+    options: { max-size: "10m", max-file: "3" }
+
 services:
   clickhouse:
-    image: clickhouse/clickhouse-server:24.3
-    container_name: konduit-clickhouse
+    image: clickhouse/clickhouse-server:26.8-alpine
+    restart: unless-stopped
+    logging: *logging
+    # Published on this machine only, for a collector running outside Docker.
     ports:
-      - "8123:8123"   # HTTP interface (used by Go driver)
-      - "9000:9000"   # Native TCP interface
+      - "127.0.0.1:${CLICKHOUSE_HTTP_PORT:-8123}:8123"
     volumes:
       - clickhouse_data:/var/lib/clickhouse
-      - ./migrations:/docker-entrypoint-initdb.d
+      - ./deploy/clickhouse/system-logs.xml:/etc/clickhouse-server/config.d/system-logs.xml:ro
     environment:
-      CLICKHOUSE_DB: konduit
       CLICKHOUSE_USER: konduit_user
-      CLICKHOUSE_PASSWORD: konduit_pass
-      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?run scripts/init-env.ps1 or copy .env.example to .env}
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
     healthcheck:
-      test: ["CMD", "wget", "--spider", "-q", "http://localhost:8123/ping"]
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:8123/ping"]
       interval: 5s
       timeout: 3s
-      retries: 10
-    restart: unless-stopped
+      retries: 20
+    stop_grace_period: 30s
+
+  collector:
+    <<: *hardened
+    build: ./collector
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${COLLECTOR_PORT:-4317}:4317"
+    environment:
+      APP_ENV: production
+      CLICKHOUSE_HOST: clickhouse
+      CLICKHOUSE_USER: konduit_user
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?}
+      INGEST_API_KEY: ${INGEST_API_KEY:?}
+      READ_API_KEY: ${READ_API_KEY:?}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
+      ANOMALY_ZSCORE_THRESHOLD: ${ANOMALY_ZSCORE_THRESHOLD:-}
+      ANOMALY_MIN_SAMPLES: ${ANOMALY_MIN_SAMPLES:-}
+    depends_on:
+      clickhouse: { condition: service_healthy }
+    # Long enough to write buffered rows before the container is killed.
+    stop_grace_period: 30s
+
+  dashboard:
+    <<: *hardened
+    build: ./dashboard
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${DASHBOARD_PORT:-3000}:3000"
+    environment:
+      COLLECTOR_URL: http://collector:4317
+      READ_API_KEY: ${READ_API_KEY:?}
+      DASHBOARD_USER: ${DASHBOARD_USER:-admin}
+      DASHBOARD_PASSWORD: ${DASHBOARD_PASSWORD:?}
+    tmpfs:
+      - /app/.next/cache:uid=1000,gid=1000
+    depends_on:
+      collector: { condition: service_healthy }
+
+  # Simulated traffic: docker compose --profile demo up -d
+  demo:
+    <<: *hardened
+    profiles: [demo]
+    build: ./demo-service
+    ports:
+      - "127.0.0.1:${DEMO_PORT:-8080}:8080"
+    environment:
+      COLLECTOR_URL: http://collector:4317
+      INGEST_API_KEY: ${INGEST_API_KEY:?}
+    depends_on:
+      collector: { condition: service_healthy }
 
 volumes:
   clickhouse_data:
-    driver: local
