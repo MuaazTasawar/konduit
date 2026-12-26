@@ -28,3 +28,12 @@ desktop.ini
 .vscode/
 .idea/
 *.swp
+
+# Any env file, anywhere; only the templates are tracked
+.env
+.env.*
+!.env.example
+
+# Build caches
+*.tsbuildinfo
+dashboard/coverage/
