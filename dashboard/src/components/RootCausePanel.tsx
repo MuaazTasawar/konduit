@@ -1,186 +1,67 @@
 "use client";
 
-import { Anomaly } from "@/lib/api";
+import Link from "next/link";
+import { apiUrl, type Anomaly, type Metric } from "@/lib/api";
+import { formatDateTime, formatDuration, metricFormatter } from "@/lib/format";
+import { usePolling } from "@/lib/usePolling";
+import MetricsChart from "./MetricsChart";
+import { ErrorNotice, StatCard } from "./ui";
 
-interface Props {
-  anomaly: Anomaly;
+const MINUTE = 60_000;
+
+/** The smallest range offered by the filters that still contains the moment. */
+function windowCovering(iso: string): string {
+  const age = (Date.now() - Date.parse(iso)) / MINUTE + 5;
+  return String([60, 360, 1440, 10080].find((w) => w >= age) ?? 10080);
 }
 
-export default function RootCausePanel({ anomaly }: Props) {
-  const zScoreLabel =
-    anomaly.z_score > 5 ? "CRITICAL" : anomaly.z_score > 3 ? "HIGH" : "ELEVATED";
-
-  const zColor =
-    anomaly.z_score > 5
-      ? "var(--error)"
-      : anomaly.z_score > 3
-      ? "var(--warning)"
-      : "var(--accent-bright)";
+export default function RootCausePanel({ anomaly }: { anomaly: Anomaly }) {
+  const detected = Date.parse(anomaly.detected_at);
+  const format = metricFormatter(anomaly.metric_name);
+  const { data, error } = usePolling<{ metrics: Metric[] }>(
+    apiUrl("metrics", {
+      service: anomaly.service_name, metric: anomaly.metric_name, limit: 1000,
+      since: new Date(detected - 10 * MINUTE).toISOString(), until: new Date(detected + 10 * MINUTE).toISOString(),
+    }),
+  );
+  const points = [...(data?.metrics ?? [])].reverse();
+  const link = `service=${encodeURIComponent(anomaly.service_name)}&window=${windowCovering(anomaly.detected_at)}`;
+  const byAI = anomaly.hypothesis_status === "ready";
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "1.25rem" }}>
-      {/* Header */}
-      <div
-        style={{
-          padding: "1rem",
-          background: "var(--error-glow)",
-          border: "1px solid rgba(239,68,68,0.3)",
-          borderRadius: "8px",
-        }}
-      >
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "8px" }}>
-          <div style={{ fontWeight: "700", fontSize: "0.9rem", color: "var(--error)" }}>
-            Anomaly Detected
-          </div>
-          <span
-            style={{
-              fontSize: "0.65rem",
-              fontWeight: "700",
-              color: zColor,
-              background: `${zColor}22`,
-              border: `1px solid ${zColor}55`,
-              padding: "2px 8px",
-              borderRadius: "4px",
-              letterSpacing: "0.08em",
-            }}
-          >
-            {zScoreLabel}
-          </span>
+    <div className="stack">
+      <div className="stat-grid">
+        <StatCard label="Detected value" value={format(anomaly.current_value)} tone="var(--error)" sub={`baseline ${format(anomaly.baseline_mean)}`} />
+        <StatCard label="Z-score" value={`${anomaly.z_score.toFixed(1)}σ`} sub="above the baseline" />
+        <StatCard label="Duration"
+          value={anomaly.resolved_at ? formatDuration(Date.parse(anomaly.resolved_at) - detected) : "Ongoing"}
+          tone={anomaly.resolved_at ? "var(--success)" : "var(--error)"} sub={`since ${formatDateTime(anomaly.detected_at)}`} />
+      </div>
+      <div className="card stack-sm">
+        <div className="row">
+          <h2>Root cause hypothesis</h2>
+          {byAI && <span className="badge badge-info">AI · {anomaly.model}</span>}
+          {anomaly.hypothesis_status === "fallback" && <span className="badge">Rule-based summary</span>}
         </div>
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "1rem" }}>
-          <div>
-            <div style={{ fontSize: "0.65rem", color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.08em", marginBottom: "4px" }}>
-              Service
-            </div>
-            <div style={{ fontSize: "0.9rem", fontWeight: "600", color: "var(--text-primary)" }}>
-              {anomaly.service_name}
-            </div>
-          </div>
-          <div>
-            <div style={{ fontSize: "0.65rem", color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.08em", marginBottom: "4px" }}>
-              Error Rate
-            </div>
-            <div style={{ fontSize: "0.9rem", fontWeight: "700", color: "var(--error)" }}>
-              {(anomaly.current_value * 100).toFixed(1)}%
-            </div>
-          </div>
-          <div>
-            <div style={{ fontSize: "0.65rem", color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.08em", marginBottom: "4px" }}>
-              Z-Score
-            </div>
-            <div style={{ fontSize: "0.9rem", fontWeight: "700", color: zColor }}>
-              {anomaly.z_score.toFixed(2)}σ
-            </div>
-          </div>
+        <div className="hypothesis">{anomaly.hypothesis_status === "pending" ? "Analysing recent traces and logs…" : anomaly.hypothesis}</div>
+        {byAI && <p className="small muted">Generated by AI from recorded telemetry. Check it against the evidence before acting on it.</p>}
+        {anomaly.hypothesis_status === "fallback" && (
+          <p className="small muted">AI analysis was not available. Check GEMINI_API_KEY and the collector&apos;s log.</p>
+        )}
+        <div className="row">
+          <Link href={`/traces?${link}&status=error`}>Failing traces</Link>
+          <Link href={`/logs?${link}&severity=ERROR`}>Error logs</Link>
         </div>
       </div>
-
-      {/* AI Root Cause */}
-      <div>
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: "8px",
-            marginBottom: "0.75rem",
-          }}
-        >
-          <div
-            style={{
-              width: "20px",
-              height: "20px",
-              background: "var(--accent)",
-              borderRadius: "4px",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              fontSize: "10px",
-              color: "white",
-              fontWeight: "700",
-              flexShrink: 0,
-            }}
-          >
-            AI
-          </div>
-          <span style={{ fontWeight: "600", fontSize: "0.85rem", color: "var(--text-primary)" }}>
-            Root Cause Hypothesis
-          </span>
-          <span
-            style={{
-              fontSize: "0.65rem",
-              color: "var(--text-muted)",
-              background: "var(--bg-secondary)",
-              padding: "2px 6px",
-              borderRadius: "4px",
-            }}
-          >
-            Gemini 2.0 Flash
-          </span>
+      <ErrorNotice message={error} />
+      {points.length > 0 && (
+        <div className="card">
+          <MetricsChart title={`${anomaly.metric_name} around detection`} format={format}
+            times={points.map((p) => Date.parse(p.timestamp))}
+            series={[{ name: anomaly.metric_name, color: "var(--series-1)", values: points.map((p) => p.value) }]}
+            baseline={anomaly.baseline_mean} marker={{ time: detected, label: "detected" }} />
         </div>
-
-        <div
-          style={{
-            background: "var(--bg-secondary)",
-            border: "1px solid var(--border)",
-            borderLeft: "3px solid var(--accent)",
-            borderRadius: "6px",
-            padding: "1rem",
-            fontSize: "0.85rem",
-            color: "var(--text-primary)",
-            lineHeight: "1.7",
-            fontStyle: "italic",
-          }}
-        >
-          {anomaly.hypothesis || "No hypothesis generated. Ensure GEMINI_API_KEY is set and quota is available."}
-        </div>
-      </div>
-
-      {/* Metadata */}
-      <div
-        style={{
-          display: "grid",
-          gridTemplateColumns: "1fr 1fr",
-          gap: "0.75rem",
-        }}
-      >
-        <div
-          className="card"
-          style={{ padding: "0.75rem" }}
-        >
-          <div style={{ fontSize: "0.65rem", color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.08em", marginBottom: "6px" }}>
-            Metric
-          </div>
-          <div style={{ fontSize: "0.8rem", color: "var(--text-secondary)" }}>
-            {anomaly.metric_name}
-          </div>
-        </div>
-        <div className="card" style={{ padding: "0.75rem" }}>
-          <div style={{ fontSize: "0.65rem", color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.08em", marginBottom: "6px" }}>
-            Detected At
-          </div>
-          <div style={{ fontSize: "0.8rem", color: "var(--text-secondary)" }}>
-            {new Date(anomaly.detected_at).toLocaleString()}
-          </div>
-        </div>
-      </div>
-
-      {/* Advice */}
-      <div
-        style={{
-          background: "rgba(59,130,246,0.05)",
-          border: "1px solid rgba(59,130,246,0.2)",
-          borderRadius: "6px",
-          padding: "0.75rem",
-          fontSize: "0.78rem",
-          color: "var(--text-secondary)",
-        }}
-      >
-        <strong style={{ color: "var(--accent-bright)" }}>Next steps:</strong> Check service logs
-        for {anomaly.service_name} around{" "}
-        {new Date(anomaly.detected_at).toLocaleTimeString()}. Correlate with upstream
-        dependencies and recent deployments. Verify connection pool limits and retry
-        budgets.
-      </div>
+      )}
     </div>
   );
 }
